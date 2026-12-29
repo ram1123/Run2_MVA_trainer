@@ -11,6 +11,8 @@ How to run (from MVA_training/ggH_BDT, repo pixi default env; locally = CPU unle
         64 GB Ray GPU worker only loads the cache and trains).
     --skip-existing-folds: final training (-param_search 0) only; folds whose model .pkl already exists in
         output/bdt_<name>_<year>/ are not retrained (resume after a lost Ray worker, same name/params).
+    --jvm-event-veto: Run 3, drop events with a jet in a jet-veto-map region, for jet-mode stage-1 ntuples;
+        JVMEventVeto must be in --name (and only then). It has its own cached training dataframe.
 
 Example:
     cd MVA_training/ggH_BDT
@@ -46,7 +48,9 @@ from modules.workflow import (
 )
 
 from modules.utils import (
+    JVM_LABEL_TAG,
     apply_gghChannelSelection,
+    get_jvm_field,
     reweightMassToFlat,
     reweightMassToTargetDist_workflow,
     split_into_n_parts,
@@ -56,11 +60,13 @@ from modules.utils_logger import logger
 
 plt.style.use(hep.style.CMS)
 
-def get_cache_paths(save_path, year, negWgtHandling, mass_decorrelation_strat):
+def get_cache_paths(save_path, year, negWgtHandling, mass_decorrelation_strat, jvm_event_veto=False):
     cache_dir = Path(save_path) / "cached_training_df"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     tag = f"{year}__negWgt-{negWgtHandling}__massDecorr-{mass_decorrelation_strat}"
+    if jvm_event_veto:  # never share a cache between the two selections
+        tag += f"__{JVM_LABEL_TAG}"
     parquet_path = cache_dir / f"training_df_{tag}.parquet"
     meta_path = cache_dir / f"training_df_{tag}.json"
     return parquet_path, meta_path
@@ -255,7 +261,11 @@ if __name__ == "__main__":
     # resume a final training whose Ray worker died: keep fold models already written by the same run
     parser.add_argument("--skip-existing-folds", dest="skip_existing_folds", action="store_true",
                         help="final training only: skip a fold whose <save_path>/<name>_<label>.pkl exists")
+    parser.add_argument("--jvm-event-veto", "--jvm_event_veto", dest="jvm_event_veto", action="store_true",
+                        help="Run 3: drop events with a jet in a jet-veto-map region; 'JVMEventVeto' must be in --name")
     sysargs = parser.parse_args()
+    if sysargs.jvm_event_veto != (JVM_LABEL_TAG in sysargs.name):
+        parser.error(f"'{JVM_LABEL_TAG}' must be in --name if and only if --jvm-event-veto is given (--name {sysargs.name})")
     year = sysargs.year
     name = sysargs.name
     negWgtHandling = sysargs.negWgtHandling
@@ -287,6 +297,7 @@ if __name__ == "__main__":
         year=year,
         negWgtHandling=negWgtHandling,
         mass_decorrelation_strat=sysargs.mass_decorrelation_strat,
+        jvm_event_veto=sysargs.jvm_event_veto,
     )
 
     # client =  Client(n_workers=31,  threads_per_worker=1, processes=True, memory_limit='12 GiB') 
@@ -357,6 +368,8 @@ if __name__ == "__main__":
             #         parquet_path = load_path_exception+f"/dyTo2Mu_M-50_aMCatNLO/*/*.parquet"
             #         filelist_big += glob.glob(parquet_path)
 
+            jvm_field = get_jvm_field(filelist_big, sample) if sysargs.jvm_event_veto and filelist_big else None
+
             if "dy" in sample:
                 n_parts = 4
             else:
@@ -374,13 +387,15 @@ if __name__ == "__main__":
                     fields2load_prepared = prepare_features(zip_sample, fields2load) # add variation to the name
                     if "vbf_tag_override" in zip_sample.fields:  # transformer-tagged inputs: ggH = ~tag
                         fields2load_prepared = fields2load_prepared + ["vbf_tag_override"]
+                    if jvm_field is not None and jvm_field not in fields2load_prepared:
+                        fields2load_prepared = fields2load_prepared + [jvm_field]
                     training_features_prepared = prepare_features(zip_sample, training_features) # do the same thing to training features
 
                     # print(f"fields2load after: {fields2load_prepared}")
                     zip_sample = ak.zip({
                         field: zip_sample[field] for field in fields2load_prepared
                     })
-                    zip_sample = apply_gghChannelSelection(zip_sample)
+                    zip_sample = apply_gghChannelSelection(zip_sample, jvm_field)
 
                 except Exception as error:
                     raise FileNotFoundError(f"Parquet for {sample} not found with error {error}. skipping!")
@@ -475,6 +490,7 @@ if __name__ == "__main__":
                 "negWgtHandling": negWgtHandling,
                 "mass_decorrelation_strat": sysargs.mass_decorrelation_strat,
                 "training_features": training_features_prepared,
+                "jvm_event_veto": sysargs.jvm_event_veto,
             },
         )
 

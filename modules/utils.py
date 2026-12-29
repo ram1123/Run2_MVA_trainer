@@ -5,6 +5,7 @@ import awkward as ak
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from scipy.optimize import linear_sum_assignment
 from rich import print
 
@@ -848,7 +849,48 @@ def reweightMassToFlat(df, sig_datasets, validation_plot_path, nbins=80, mmin=11
 
 
 
-def apply_gghChannelSelection(delayed_dak_zip):
+# JVM event veto (Run 3), same rule as copperheadV2 modules/selection.py (not importable here: both packages are
+# called "modules"): jet-mode stage-1 drops the vetoed jet, keeps the event and saves JVM_FLAG_FIELD. Older
+# jet-mode ntuples have only the fallback, PuppiMET_sumEt set to 0 in those events.
+JVM_FLAG_FIELD = "jvm_has_vetoed_jet"
+JVM_FALLBACK_FIELD = "PuppiMET_sumEt"
+JVM_LABEL_TAG = "JVMEventVeto"
+JVM_MIN_EVENTS = 1000  # below this a sample may have no flagged event by chance (typical rate: 2-7%)
+
+
+def get_jvm_field(files, sample):
+    """Column the JVM event veto reads for this sample; stops if the veto can't work on these files."""
+    run2 = [f for f in files if any(part.startswith(("2016", "2017", "2018")) for part in Path(f).parts)]
+    if run2:
+        raise ValueError(f"The JVM event veto is a Run-3 selection, but {sample} has Run-2 files: {run2[0]}")
+    by_sample_dir = {}  # e.g. --year all, or a wildcard sample: every directory must pass on its own
+    for f in files:
+        by_sample_dir.setdefault(Path(f).parent.parent, []).append(f)
+    fields = set()
+    for sample_dir, dir_files in by_sample_dir.items():
+        has_flag = {JVM_FLAG_FIELD in pq.read_schema(f).names for f in dir_files}
+        if len(has_flag) > 1:
+            raise ValueError(f"Only some files of {sample_dir} have '{JVM_FLAG_FIELD}'")
+        if has_flag == {True}:
+            fields.add(JVM_FLAG_FIELD)
+            continue
+        fields.add(JVM_FALLBACK_FIELD)
+        n_events = 0
+        for f in dir_files:
+            sum_et = pq.read_table(f, columns=[JVM_FALLBACK_FIELD])[JVM_FALLBACK_FIELD].to_numpy()
+            n_events += len(sum_et)
+            if (sum_et == 0).any():
+                break
+        else:
+            message = f"no '{JVM_FLAG_FIELD}' column and no event with {JVM_FALLBACK_FIELD} == 0 in {sample_dir}"
+            if n_events >= JVM_MIN_EVENTS:
+                raise ValueError(f"JVM event veto: {message}; stage-1 was not run in jet mode")
+            print(f"[WARN] JVM event veto: {message} ({n_events} events, too few to tell)")
+    # the fallback also works for files with the flag: jet mode sets both
+    return JVM_FALLBACK_FIELD if JVM_FALLBACK_FIELD in fields else JVM_FLAG_FIELD
+
+
+def apply_gghChannelSelection(delayed_dak_zip, jvm_field=None):
     """
     small wrapper that takes delayed dask awkward zip and converts them to pandas dataframe
     with zip's keys as columns with extra column "dataset" to be named the string value given
@@ -883,8 +925,14 @@ def apply_gghChannelSelection(delayed_dak_zip):
         train_region &
         ~btag_cut # btag cut is for VH and ttH categories
     )
+    if jvm_field is not None:  # drop events with a jet in a jet-veto-map region
+        jvm = delayed_dak_zip[jvm_field]
+        jvm_pass = (jvm == False) if jvm_field == JVM_FLAG_FIELD else (jvm != 0)  # noqa: E712 (awkward)
+        category_selection = category_selection & ak.fill_none(jvm_pass, value=False)
     # print(f"category_selection sum: {ak.sum(category_selection)}")
     computed_zip = delayed_dak_zip[category_selection].compute()
+    if jvm_field is not None:  # only needed for the cut: same columns as without the veto
+        computed_zip = computed_zip[[f for f in computed_zip.fields if f != jvm_field]]
     return computed_zip
 
 
