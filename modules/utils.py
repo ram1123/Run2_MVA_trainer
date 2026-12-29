@@ -867,6 +867,10 @@ def apply_gghChannelSelection(delayed_dak_zip):
     
 
     prod_cat_cut =  ~(vbf_cut & jet1_cut)
+    # transformer-tagged inputs (scripts/build_transformer_tagged_stage1.py): ggH = complement of the VBF tag
+    if "vbf_tag_override" in delayed_dak_zip.fields:
+        prod_cat_cut = ~ak.fill_none(delayed_dak_zip.vbf_tag_override, value=False)
+        print("ggH cat = ~vbf_tag_override (transformer tag)")
     print("ggH cat!")
 
     # btag_cut = ak.fill_none((delayed_dak_zip.nBtagLoose_nominal >= 2), value=False) | ak.fill_none((delayed_dak_zip.nBtagMedium_nominal >= 1), value=False)

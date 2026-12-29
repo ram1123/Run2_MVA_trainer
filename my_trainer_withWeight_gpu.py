@@ -1,4 +1,25 @@
+"""
+Train the ggH-category BDT (XGBoost, 4 folds, optional Optuna search) on stage-1 f1_0 parquet.
+XGBoost uses device="cuda" when a GPU is visible (modules/workflow.py get_xgb_device), else CPU.
+The training dataframe is cached under <load_path>/<year>/cached_training_df/ and reused.
+
+How to run (from MVA_training/ggH_BDT, repo pixi default env; locally = CPU unless the session has a GPU):
+    ../../run_in_pixi.sh default python my_trainer_withWeight_gpu.py --name <model> --year <year|all> \
+        -load <stage1_output> [-param_search 1 --n_trials 21] [--massDeCorrStrat ...] [--negWgtHandling ...]
+    On a Ray GPU: ray_train_bdt.py submit -- <same args> (see its header). train.sh holds the usual settings.
+    --cache-only: build the cached training dataframe and exit (e.g. on a large-memory CPU session, so a
+        64 GB Ray GPU worker only loads the cache and trains).
+    --skip-existing-folds: final training (-param_search 0) only; folds whose model .pkl already exists in
+        output/bdt_<name>_<year>/ are not retrained (resume after a lost Ray worker, same name/params).
+
+Example:
+    cd MVA_training/ggH_BDT
+    ../../run_in_pixi.sh default python my_trainer_withWeight_gpu.py --name Nov21_2026_FlatDist_ReWgtNormalized --year all \
+        -load /work/projects/hmm/shar1172/hmm_ntuples/copperheadV1clean/Run3_nanoAODv15_FilterEvents_Nov21_Final_Syst_LumiSplit/stage1_output \
+        -param_search 0 --massDeCorrStrat flatDist --negWgtHandling takeAbsWgts
+"""
 import argparse
+import faulthandler
 import glob
 import os
 import time
@@ -92,7 +113,62 @@ def prepare_features_from_df(df, features, variation="nominal"):
     return features_var
 
 
+def normalize_year_label(year_value):
+    if pd.isna(year_value):
+        return "unknown"
+    if isinstance(year_value, (np.integer, int)):
+        return str(int(year_value))
+    if isinstance(year_value, (np.floating, float)) and float(year_value).is_integer():
+        return str(int(year_value))
+    return str(year_value)
+
+
+def build_year_one_hot_config(df, features, enable_one_hot):
+    config = {
+        "year_one_hot": {
+            "enabled": False,
+            "source_column": "year",
+            "categories": [],
+            "encoded_columns": [],
+        }
+    }
+    updated_features = list(features)
+
+    if (not enable_one_hot) or ("year" not in updated_features):
+        return df, updated_features, config
+
+    source_column = config["year_one_hot"]["source_column"]
+    if source_column not in df.columns:
+        raise KeyError(f"Cannot one-hot encode missing column: {source_column}")
+
+    df = df.copy()
+    normalized_years = df[source_column].map(normalize_year_label)
+    categories = sorted(normalized_years.unique().tolist())
+    encoded_columns = [f"year_{category}" for category in categories]
+
+    for category, encoded_column in zip(categories, encoded_columns):
+        df[encoded_column] = (normalized_years == category).astype(np.int8)
+
+    updated_features = [feature for feature in updated_features if feature != "year"]
+    updated_features.extend(encoded_columns)
+
+    config["year_one_hot"] = {
+        "enabled": True,
+        "source_column": source_column,
+        "categories": categories,
+        "encoded_columns": encoded_columns,
+    }
+    return df, updated_features, config
+
+
+def resolve_year_encoding_mode(year, requested_mode):
+    if requested_mode == "auto":
+        return "onehot" if year == "all" else "raw"
+    return requested_mode
+
+
 if __name__ == "__main__":
+    faulthandler.enable()  # a native crash (e.g. in the Ray worker) then leaves a traceback in the log
     parser = argparse.ArgumentParser()
     parser.add_argument(
     "-y",
@@ -162,19 +238,40 @@ if __name__ == "__main__":
         action=argparse.BooleanOptionalAction,
         help="If true, rebuild and overwrite the cached training dataframe.",
     )
+    parser.add_argument(
+        "--year_encoding",
+        dest="year_encoding",
+        choices=["auto", "raw", "onehot"],
+        default="auto",
+        action="store",
+        help="How to encode the year input feature. 'auto' keeps one-hot for all-year training and raw year otherwise.",
+    )
+    # sized down for a Ray GPU worker (<= 64 GB) by ray_train_bdt.py
+    parser.add_argument("--dask-workers", dest="dask_workers", type=int, default=10, help="local Dask workers for loading")
+    parser.add_argument("--dask-memory-limit", dest="dask_memory_limit", default="25 GiB", help="memory limit per Dask worker")
+    # build the cache on a big-memory CPU session, then train from it on a 64 GB Ray GPU worker
+    parser.add_argument("--cache-only", dest="cache_only", action="store_true",
+                        help="build/reuse the cached training dataframe and exit before training")
+    # resume a final training whose Ray worker died: keep fold models already written by the same run
+    parser.add_argument("--skip-existing-folds", dest="skip_existing_folds", action="store_true",
+                        help="final training only: skip a fold whose <save_path>/<name>_<label>.pkl exists")
     sysargs = parser.parse_args()
     year = sysargs.year
     name = sysargs.name
     negWgtHandling = sysargs.negWgtHandling
+    resolved_year_encoding = resolve_year_encoding_mode(year, sysargs.year_encoding)
     # mass_decorrelation_strat = sysargs.mass_decorrelation_strat
     args = {
         "year": year,
         "name": name,
+        "year_encoding": resolved_year_encoding,
         # "mass_decorrelation_strat": mass_decorrelation_strat,
         "do_massscan": False,
         "evaluate_allyears_dnn": False,
         "output_path": "output/trained_MVAs",
         "label": "",
+        "feature_preprocessing": {},
+        "skip_existing_folds": sysargs.skip_existing_folds,
         # "do_hyperparam_search": !(sysargs.do_hyperparam_search==0), # if zero, then do not do hyperparam search
     }
     do_hyperparam_search = (sysargs.do_hyperparam_search!=0) # if zero, then do not do hyperparam search
@@ -193,7 +290,7 @@ if __name__ == "__main__":
     )
 
     # client =  Client(n_workers=31,  threads_per_worker=1, processes=True, memory_limit='12 GiB') 
-    client =  Client(n_workers=10,  threads_per_worker=1, processes=True, memory_limit='25 GiB') 
+    client =  Client(n_workers=sysargs.dask_workers,  threads_per_worker=1, processes=True, memory_limit=sysargs.dask_memory_limit)
 
     
     if year == "2016":
@@ -248,7 +345,8 @@ if __name__ == "__main__":
             print(f"running sample {sample}")
             parquet_path = load_path + f"/{sample}/*/*.parquet"
             print(f"parquet_path: {parquet_path}")
-            filelist_big = glob.glob(parquet_path)
+            # vbf_powheg_herwig is a PS-alternative sample, not extra nominal VBF signal
+            filelist_big = [f for f in glob.glob(parquet_path) if "/vbf_powheg_herwig/" not in f]
 
             # FIXME --------------------
             # print(f"===> year: {year}")
@@ -274,6 +372,8 @@ if __name__ == "__main__":
                     zip_sample = dak.from_parquet(filelist)
 
                     fields2load_prepared = prepare_features(zip_sample, fields2load) # add variation to the name
+                    if "vbf_tag_override" in zip_sample.fields:  # transformer-tagged inputs: ggH = ~tag
+                        fields2load_prepared = fields2load_prepared + ["vbf_tag_override"]
                     training_features_prepared = prepare_features(zip_sample, training_features) # do the same thing to training features
 
                     # print(f"fields2load after: {fields2load_prepared}")
@@ -378,30 +478,21 @@ if __name__ == "__main__":
             },
         )
 
-    # one hot-encode start ----------------------------------------------------
-    do_one_hot_encode = False
-    if do_one_hot_encode:
-        # One-hot encode the 'year' column
-        year_col_name = "year"
-        if year_col_name in df_total.columns:
-            print(f"df_total b4: {df_total[year_col_name]}")
-            one_hot_df = pd.get_dummies(df_total[year_col_name], prefix=year_col_name, dtype=int)
-            # one_hot_df.columns = one_hot_df.columns.str.replace('.', '_') # replace "." with "_" in year columns
-    
-            # Concatenate the new dummy columns with the original DataFrame
-            df_total = pd.concat([df_total, one_hot_df], axis=1)
-            
-            # Drop the original 'Segment' column
-            df_total.drop(year_col_name, axis=1, inplace=True)
-            print(df_total.columns)
-            # print(df_total)
-            filtered_df = df_total.filter(like=year_col_name, axis=1) # axis=1 specifies filtering columns
-            training_features.remove(year_col_name)
-            training_features = training_features + list(one_hot_df.columns)
-            print(f"training_features after: {training_features}")
-            print(f"df_total after: {filtered_df}")
-            print(f"one_hot_df.columns: {one_hot_df.columns}")
-    # one hot-encode end ----------------------------------------------------
+    if sysargs.cache_only:
+        print(f"[INFO] --cache-only: training dataframe cached at {cache_parquet_path} ({len(df_total)} rows); exiting")
+        client.close()
+        raise SystemExit(0)
+
+    do_one_hot_encode = resolved_year_encoding == "onehot"
+    df_total, training_features_encoded, feature_preprocessing = build_year_one_hot_config(
+        df_total,
+        training_features,
+        enable_one_hot=do_one_hot_encode,
+    )
+    args["feature_preprocessing"] = feature_preprocessing
+    print(f"requested year_encoding: {sysargs.year_encoding}")
+    print(f"resolved year_encoding: {resolved_year_encoding}")
+    print(f"feature_preprocessing: {feature_preprocessing}")
 
     
     # apply random shuffle, so that signal and bkg samples get mixed up well
@@ -417,7 +508,7 @@ if __name__ == "__main__":
     print("prepare_dataset done")
     print(f"df_total.columns: {df_total.columns}")
 
-    training_features_prepared = prepare_features_from_df(df_total, training_features)
+    training_features_prepared = prepare_features_from_df(df_total, training_features_encoded)
     if not training_features_prepared:
         raise RuntimeError("No training features could be resolved from the training dataframe schema.")
     classifier_train(df_total, args, training_samples, training_features_prepared, random_seed_val, save_path, do_hyperparam_search=do_hyperparam_search, n_trials=sysargs.n_trials)

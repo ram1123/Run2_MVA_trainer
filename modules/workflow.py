@@ -34,6 +34,50 @@ def _utc_now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _log_mem(tag):
+    """Print process RSS/peak and container (cgroup) memory: a Ray worker past its RAM limit is killed silently."""
+    out = []
+    try:
+        with open("/proc/self/status") as f:
+            st = dict(line.split(":", 1) for line in f if line.startswith(("VmRSS", "VmHWM")))
+        out.append(f"rss {int(st['VmRSS'].split()[0]) / 2**20:.1f} GiB, peak {int(st['VmHWM'].split()[0]) / 2**20:.1f} GiB")
+    except Exception:
+        pass
+    for cur, lim in (("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"),
+                     ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+        try:
+            used = int(open(cur).read()) / 2**30
+            limit = open(lim).read().strip()
+            limit = f"{int(limit) / 2**30:.1f}" if limit.isdigit() else limit
+            out.append(f"cgroup {used:.1f}/{limit} GiB")
+            break
+        except Exception:
+            pass
+    try:  # cgroup v2: anon excludes page cache; oom_kill > 0 means the cgroup OOM killer has fired
+        anon = next(int(l.split()[1]) for l in open("/sys/fs/cgroup/memory.stat") if l.startswith("anon "))
+        ooms = next(int(l.split()[1]) for l in open("/sys/fs/cgroup/memory.events") if l.startswith("oom_kill "))
+        out.append(f"anon {anon / 2**30:.1f} GiB, oom_kill {ooms}")
+    except Exception:
+        pass
+    print(f"[mem] {tag}: {', '.join(out) or 'n/a'}", flush=True)
+
+
+def _save_fold_model(model, training_features, model_fname):
+    """Pickle a fold model as the end-of-fold save always did (booster feature names = features without
+    "_nominal"), atomically, then restore the in-memory names so the diagnostics after it are unchanged."""
+    booster = model.get_booster()
+    orig_names = booster.feature_names
+    booster.feature_names = [feat.replace("_nominal", "") for feat in training_features]
+    os.makedirs(os.path.dirname(model_fname) or ".", exist_ok=True)
+    tmp = f"{model_fname}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            pickle.dump(model, f)
+        os.replace(tmp, model_fname)  # a kill mid-write never leaves a truncated .pkl
+    finally:
+        booster.feature_names = orig_names
+
+
 def _array_stats(x, name):
     x = np.asarray(x)
     out = {
@@ -556,6 +600,27 @@ def classifier_train(df, args, training_samples, training_features, random_seed_
         val_folds = [(i+f)%nfolds for f in [2]]
         eval_folds = [(i+f)%nfolds for f in [3]]
 
+        # resume after a lost worker: keep a fold model only if it was trained with this fold's tuned params
+        existing_model = f"{save_path}/{name}_{label}.pkl"
+        if args.get("skip_existing_folds") and not do_hyperparam_search and os.path.exists(existing_model):
+            try:
+                with open(existing_model, "rb") as f:
+                    old_model = pickle.load(f)
+                old_params = old_model.get_params()
+                best = load_best_params_for_fold(meta_path, i)
+                # same tuned params, seed, device (no CPU/GPU mix across folds) and input width
+                same_params = (bool(best) and all(old_params.get(k) == v for k, v in best.items())
+                               and old_params.get("random_state") == random_seed_val
+                               and old_params.get("device") == get_xgb_device()
+                               and getattr(old_model, "n_features_in_", None) == len(training_features))
+            except Exception as e:
+                print(f"Fold {i}: cannot check {existing_model} ({type(e).__name__}: {e}); retrain")
+                same_params = False
+            if same_params:
+                print(f"Skip classifier #{i+1} out of {nfolds}: model with the tuned params exists ({existing_model})")
+                continue
+            print(f"Fold {i}: {existing_model} does not match the tuned params; retrain")
+
         print(f"Train classifier #{i+1} out of {nfolds}")
         print(f"Training folds: {train_folds}")
         print(f"Validation folds: {val_folds}")
@@ -766,10 +831,16 @@ def classifier_train(df, args, training_samples, training_features, random_seed_
         # feature_weights=None)
         model.fit(xp_train, y_train, sample_weight = w_train, eval_set=eval_set, verbose=False)
         # model.fit(xp_train, y_train, sample_weight = w_train, eval_set=eval_set, verbose=False, sample_weight_eval_set=[w_train, weight_nom_val])
-        
+        # save now: the Ray worker was killed in the KS/ROC/plot steps below (Dec 9/10) and the fold was lost
+        model_fname = f"{save_path}/{name}_{label}.pkl"
+        _save_fold_model(model, training_features, model_fname)
+        print(f"wrote model to {model_fname} (before the diagnostics)", flush=True)
+        _log_mem(f"fold {i}: after fit + model save")
+
         y_pred = model.predict_proba(xp_val)[:, 1].ravel()
         y_pred_train = model.predict_proba(xp_train)[:, 1].ravel()
-        y_eval_pred = model.predict_proba(xp_eval)[:, 1].ravel()        
+        y_eval_pred = model.predict_proba(xp_eval)[:, 1].ravel()
+        _log_mem(f"fold {i}: after predict")
         print("y_pred_______________________________________________________________")
         print("y_pred_______________________________________________________________")
         print("y_pred_______________________________________________________________")
@@ -900,6 +971,7 @@ def classifier_train(df, args, training_samples, training_features, random_seed_
         print(f"weight_nom_train_sig: {len(weight_nom_train_sig)}")
         
         # we compare validation distribution with evaluation distribution to see if there's any over-training
+        _log_mem(f"fold {i}: before KS")
         getGOF_KS_bdt(hist_eval_sig, hist_val_sig, weight_nom_val_sig, binning, gof_save_path, label)
 
         # -------------------------------------------
@@ -919,13 +991,17 @@ def classifier_train(df, args, training_samples, training_features, random_seed_
             "weight_nom_eval": weight_nom_eval,
         }
 
+        _log_mem(f"fold {i}: before ROC")
         auc_df_NoClsBalance = fullROC_operations(fig, roc_data_dict, save_path, year, label, doClassBalance=False)
-        auc_df_ClsBalance = fullROC_operations(fig, roc_data_dict, save_path, year, label, doClassBalance=True)        
-        
+        _log_mem(f"fold {i}: after ROC (no class balance)")
+        auc_df_ClsBalance = fullROC_operations(fig, roc_data_dict, save_path, year, label, doClassBalance=True)
+        _log_mem(f"fold {i}: after ROC (class balance)")
+
         # do fig 6.5 start --------------------------------------------------------------
         get6_5(y_eval.ravel(), y_eval_pred, weight_nom_eval, save_path, f"eval_{label}")
         get6_5(y_val.ravel(), y_pred, weight_nom_val, save_path, f"val_{label}")
         # do fig 6.5 end --------------------------------------------------------------
+        _log_mem(f"fold {i}: after fig 6.5")
 
 
 
@@ -1043,14 +1119,7 @@ def classifier_train(df, args, training_samples, training_features, random_seed_
         data.nlargest(50, columns=score_name).plot(kind='barh', figsize = (20,10))
         data.plot(kind='barh', figsize = (20,10))
         plt.savefig(f"{save_path}/BDT_FeatureImportance_{label}_byGain.png")
-
-        
-        output_path = args["output_path"]
-        if not os.path.exists(save_path):
-            os.makedirs(save_path)
-        model_fname = (f"{save_path}/{name}_{label}.pkl")
-        pickle.dump(model, open(model_fname, "wb"))
-        print ("wrote model to",model_fname)
+        _log_mem(f"fold {i}: diagnostics done (model {model_fname} saved after fit)")
             
 
 def evaluation(df, args):
