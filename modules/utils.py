@@ -1,10 +1,14 @@
-import pandas as pd
-import numpy as np
 import copy
-from scipy.optimize import linear_sum_assignment
-import matplotlib.pyplot as plt
 from pathlib import Path
+
 import awkward as ak
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+from scipy.optimize import linear_sum_assignment
+from rich import print
+
 
 def get_subdirs(path):
     p = Path(path)
@@ -270,9 +274,9 @@ def PairNAnnhilateNegWgt(df, max_num_rows=80_000):
     print(f"df len {len(df)}")
     print(f"max_num_rows {max_num_rows}")
     datasets = df["dataset"].unique()
-    # year_param_name = "bdt_year"
     year_param_name = "year"
     years = df[year_param_name].unique()
+    
     # Make an empty copy of df (same columns, no rows)
     df_out = df.iloc[0:0].copy()
     
@@ -300,8 +304,6 @@ def PairNAnnhilateNegWgt(df, max_num_rows=80_000):
                 df_out = pd.concat([df_out, subset], ignore_index=True)
 
     print(f"final df_out len {len(df_out)}")
-    # print(df_out)
-    # raise ValueError
     df_out = df_out[df_out["wgt_nominal_orig"] >=0] # FIXME. we see two entries (so very few) that still have negative events, so temp solution. The two entries are from one of the none DY bkg events.
     return df_out
 
@@ -311,12 +313,10 @@ def PairNAnnhilateNegWgt_inChunks(df, max_num_rows=80_000):
     print(f"max_num_rows: {max_num_rows}")
     processed_chunks = []
     for chunk in split_df(df, max_num_rows):
-        processed_chunks.append(PairNAnnhilateNegWgt(df))
-        # processed_chunks.append([]) # FIXME
+        processed_chunks.append(PairNAnnhilateNegWgt(chunk, max_num_rows=max_num_rows))
     print(f"PairNAnnhilateNegWgt_inChunks processed_chunks len: {len(processed_chunks)}")
-    # raise ValueError
     return pd.concat(processed_chunks, axis=0)  # preserves chunk order
-    
+
 # def fillNanJetvariables(df, forward_filter, jet_variables):
 #     dijet_variables = [ 
 #         # 'jet1_eta', 
@@ -633,7 +633,6 @@ def customROC_curve_AN(label, pred, weight, doClassBalance = False):
     
     return (effBkg_total, effSig_total, thresholds, effBkgSig_df)
 
-# def fullROC_operations(fig, data_dict, name, year, label, doClassBalance=False):
 def fullROC_operations(fig, data_dict, save_path, year, label, doClassBalance=False):
     if doClassBalance:
         # save_str_addendum = "_clsWgtBal"
@@ -772,6 +771,7 @@ def fullROC_operations(fig, data_dict, save_path, year, label, doClassBalance=Fa
     fig.savefig(f"{save_path}/logFlip_auc_{label}_w_train{save_str_addendum}.pdf")
     
     plt.clf()
+    return auc_df
 
 
 def has_bad_values(arr):
@@ -779,7 +779,7 @@ def has_bad_values(arr):
     return not np.isfinite(arr).all()
 
 
-def reweightMassToFlat(df, sig_datasets, validation_plot_path, nbins=80, mmin=115, mmax=135, wgt_field="wgt_nominal_orig"):
+def reweightMassToFlat(df, sig_datasets, validation_plot_path, nbins=80, mmin=115, mmax=135, wgt_field="wgt_nominal"):
 
     # -----------------------------
     # 1) obtain bkg_df
@@ -842,12 +842,55 @@ def reweightMassToFlat(df, sig_datasets, validation_plot_path, nbins=80, mmin=11
         sig_df,
         bkg_df,
     ]).sort_index()
+    # overwrite the wgt_field
+    bkg_df[wgt_field] = bkg_df["wgt_flat"]
     return df
 
 
 
 
-def apply_gghChannelSelection(delayed_dak_zip):
+# JVM event veto (Run 3), same rule as copperheadV2 modules/selection.py (not importable here: both packages are
+# called "modules"): jet-mode stage-1 drops the vetoed jet, keeps the event and saves JVM_FLAG_FIELD. Older
+# jet-mode ntuples have only the fallback, PuppiMET_sumEt set to 0 in those events.
+JVM_FLAG_FIELD = "jvm_has_vetoed_jet"
+JVM_FALLBACK_FIELD = "PuppiMET_sumEt"
+JVM_LABEL_TAG = "JVMEventVeto"
+JVM_MIN_EVENTS = 1000  # below this a sample may have no flagged event by chance (typical rate: 2-7%)
+
+
+def get_jvm_field(files, sample):
+    """Column the JVM event veto reads for this sample; stops if the veto can't work on these files."""
+    run2 = [f for f in files if any(part.startswith(("2016", "2017", "2018")) for part in Path(f).parts)]
+    if run2:
+        raise ValueError(f"The JVM event veto is a Run-3 selection, but {sample} has Run-2 files: {run2[0]}")
+    by_sample_dir = {}  # e.g. --year all, or a wildcard sample: every directory must pass on its own
+    for f in files:
+        by_sample_dir.setdefault(Path(f).parent.parent, []).append(f)
+    fields = set()
+    for sample_dir, dir_files in by_sample_dir.items():
+        has_flag = {JVM_FLAG_FIELD in pq.read_schema(f).names for f in dir_files}
+        if len(has_flag) > 1:
+            raise ValueError(f"Only some files of {sample_dir} have '{JVM_FLAG_FIELD}'")
+        if has_flag == {True}:
+            fields.add(JVM_FLAG_FIELD)
+            continue
+        fields.add(JVM_FALLBACK_FIELD)
+        n_events = 0
+        for f in dir_files:
+            sum_et = pq.read_table(f, columns=[JVM_FALLBACK_FIELD])[JVM_FALLBACK_FIELD].to_numpy()
+            n_events += len(sum_et)
+            if (sum_et == 0).any():
+                break
+        else:
+            message = f"no '{JVM_FLAG_FIELD}' column and no event with {JVM_FALLBACK_FIELD} == 0 in {sample_dir}"
+            if n_events >= JVM_MIN_EVENTS:
+                raise ValueError(f"JVM event veto: {message}; stage-1 was not run in jet mode")
+            print(f"[WARN] JVM event veto: {message} ({n_events} events, too few to tell)")
+    # the fallback also works for files with the flag: jet mode sets both
+    return JVM_FALLBACK_FIELD if JVM_FALLBACK_FIELD in fields else JVM_FLAG_FIELD
+
+
+def apply_gghChannelSelection(delayed_dak_zip, jvm_field=None):
     """
     small wrapper that takes delayed dask awkward zip and converts them to pandas dataframe
     with zip's keys as columns with extra column "dataset" to be named the string value given
@@ -866,6 +909,10 @@ def apply_gghChannelSelection(delayed_dak_zip):
     
 
     prod_cat_cut =  ~(vbf_cut & jet1_cut)
+    # transformer-tagged inputs (scripts/build_transformer_tagged_stage1.py): ggH = complement of the VBF tag
+    if "vbf_tag_override" in delayed_dak_zip.fields:
+        prod_cat_cut = ~ak.fill_none(delayed_dak_zip.vbf_tag_override, value=False)
+        print("ggH cat = ~vbf_tag_override (transformer tag)")
     print("ggH cat!")
 
     # btag_cut = ak.fill_none((delayed_dak_zip.nBtagLoose_nominal >= 2), value=False) | ak.fill_none((delayed_dak_zip.nBtagMedium_nominal >= 1), value=False)
@@ -878,13 +925,19 @@ def apply_gghChannelSelection(delayed_dak_zip):
         train_region &
         ~btag_cut # btag cut is for VH and ttH categories
     )
-    print(f"category_selection sum: {ak.sum(category_selection)}")
+    if jvm_field is not None:  # drop events with a jet in a jet-veto-map region
+        jvm = delayed_dak_zip[jvm_field]
+        jvm_pass = (jvm == False) if jvm_field == JVM_FLAG_FIELD else (jvm != 0)  # noqa: E712 (awkward)
+        category_selection = category_selection & ak.fill_none(jvm_pass, value=False)
+    # print(f"category_selection sum: {ak.sum(category_selection)}")
     computed_zip = delayed_dak_zip[category_selection].compute()
+    if jvm_field is not None:  # only needed for the cut: same columns as without the veto
+        computed_zip = computed_zip[[f for f in computed_zip.fields if f != jvm_field]]
     return computed_zip
 
 
 
-def reweightMassToTargetDist_workflow(df, sig_datasets, validation_plot_path, nbins=80, mmin=115, mmax=135, wgt_field="wgt_nominal_orig", target_mass_centre = 91):
+def reweightMassToTargetDist_workflow(df, sig_datasets, validation_plot_path, nbins=80, mmin=115, mmax=135, wgt_field="wgt_nominal", target_mass_centre = 91):
     """
     wrapper of reweightMassToTargetDist over sig and bkg samples
     """
@@ -897,9 +950,11 @@ def reweightMassToTargetDist_workflow(df, sig_datasets, validation_plot_path, nb
     bkg_df = df[~sig_filter] # work on this
 
 
-    target_dist_load_path = "stage1_output/Run3_nanoAODv12_02Feb_FilterJetsHorn30GeV/2024/compacted/dyTo2L_M-50_incl/0/part003.parquet"
-    sig_df = reweightMassToTargetDist(sig_df, target_dist_load_path, mmin, mmax, nbins, validation_plot_path, plot_name="sigMassTargetReWgt", target_mass_centre=target_mass_centre)
-    bkg_df = reweightMassToTargetDist(bkg_df, target_dist_load_path, mmin, mmax, nbins, validation_plot_path, plot_name="bkgMassTargetReWgt", target_mass_centre=target_mass_centre)
+    # target_dist_load_path = "stage1_output/Run3_nanoAODv12_02Feb_FilterJetsHorn30GeV/2024/compacted/dyTo2L_M-50_incl/0/part003.parquet"
+
+    target_dist_load_path = "/work/projects/hmm/yun79/bdt_ref_data/stage1_output/Run3_nanoAODv12_02Feb_FilterJetsHorn30GeV/2024/compacted/dyTo2L_M-50_incl/0/part003.parquet"
+    sig_df = reweightMassToTargetDist(sig_df, target_dist_load_path, mmin, mmax, nbins, validation_plot_path, plot_name="sigMassTargetReWgt", wgt_field=wgt_field, target_mass_centre=target_mass_centre)
+    bkg_df = reweightMassToTargetDist(bkg_df, target_dist_load_path, mmin, mmax, nbins, validation_plot_path, plot_name="bkgMassTargetReWgt", wgt_field=wgt_field, target_mass_centre=target_mass_centre)
 
     # -----------------------------
     # 5) combine the two df back
@@ -926,17 +981,30 @@ def recenter_range(x_min, x_max, new_x_center):
     
     return new_x_min, new_x_max
 
-def reweightMassToTargetDist(df, target_dist_load_path, train_x_min, train_x_max, nbins, plot_save_path, plot_name="test", target_mass_centre = 91):
+
+def sin_histogram(nbins, xmin, xmax):
+    # bin edges
+    edges = np.linspace(xmin, xmax, nbins + 1)
+
+    # bin centers
+    centers = 0.5 * (edges[:-1] + edges[1:])
+
+    # histogram values following sin(x)
+    hist = 1.5 + np.sin(centers)
+    return hist
+
+def reweightMassToTargetDist(df, target_dist_load_path, train_x_min, train_x_max, nbins, plot_save_path, plot_name="test", wgt_field="wgt_nominal", target_mass_centre = 91):
 
     events_target = ak.from_parquet(target_dist_load_path)
     target = ak.to_numpy(events_target.dimuon_mass)
-    target_wgt = ak.to_numpy(events_target.wgt_nominal)
+    parquet_wgt_field = "wgt_nominal"
+    target_wgt = ak.to_numpy(events_target[parquet_wgt_field])
     
     # Source distribution (to be reweighted)
     # x = np.random.normal(loc=91, scale=6.4, size=50000)
     # w = np.ones_like(x)
     x = df["dimuon_mass"]
-    w = df["wgt_nominal"]
+    w = df[wgt_field]
     
     # -----------------------------
     # 2. Define binning
@@ -945,16 +1013,31 @@ def reweightMassToTargetDist(df, target_dist_load_path, train_x_min, train_x_max
     # train_x_max = 135
     
     # target_mass_centre = 91
-    
-    range_ = recenter_range(train_x_min, train_x_max, target_mass_centre)
-    # print(range_)
-    
-    
-    target_hist, bin_edges = np.histogram(target, bins=nbins, range=range_, weights=target_wgt)
+    # -----------------------------
+    # Define reference disctribution
+    # as histogram 'target_hist'
+    # -----------------------------
+    if target_mass_centre == "flat": # just get a flat distribution
+        print("Taking flat distribution as the Target Hist!")
+        target_hist = np.ones(nbins)
+    elif target_mass_centre == "sinusoidal":
+        nbins = 50
+        # xmin, xmax = 0, np.pi
+        xmin, xmax = 0, 2*np.pi
+        target_hist = sin_histogram(nbins, xmin, xmax)
+
+    else: # else, it's a mass value
+        range_ = recenter_range(train_x_min, train_x_max, target_mass_centre)
+        target_hist, bin_edges = np.histogram(target, bins=nbins, range=range_, weights=target_wgt)
     
     bin_edges = np.linspace(train_x_min, train_x_max, num=(nbins+1))
     source_hist, _ = np.histogram(x, bins=bin_edges, weights=w)
+
+    print(f"sum source_hist: {np.sum(source_hist)}")
+    print(f"sum target_hist b4: {np.sum(target_hist)}")
     
+    target_hist = target_hist * (np.sum(source_hist)/np.sum(target_hist)) # match target_hist sum to source_hist sum
+    print(f"sum target_hist after: {np.sum(target_hist)}")
     # -----------------------------
     # 3. Compute scale factors
     # -----------------------------
@@ -980,8 +1063,14 @@ def reweightMassToTargetDist(df, target_dist_load_path, train_x_min, train_x_max
     # 5. Plot comparison
     # -----------------------------
     train_x_center = (train_x_max + train_x_min)/2
-    plot_range_delta = train_x_center - target_mass_centre
-    plt.hist(target+plot_range_delta, bins=bin_edges, weights=target_wgt, histtype="step", density=True, label="Target")
+    # if target_mass_centre == "flat":
+    if type(target_mass_centre) == str:
+        # plt.hist(target, bins=bin_edges, weights=target_wgt, histtype="step", density=True, label="Target")
+        print("skip plot flat distribution") # FIXME
+    else:
+        plot_range_delta = train_x_center - target_mass_centre
+        plt.hist(target+plot_range_delta, bins=bin_edges, weights=target_wgt, histtype="step", density=True, label="Target")
+        
     plt.hist(x, bins=bin_edges, weights=w, histtype="step", density=True, label="Source (before)")
     
     plt.legend()
@@ -999,6 +1088,5 @@ def reweightMassToTargetDist(df, target_dist_load_path, train_x_min, train_x_max
     # -----------------------------
     # 6. re-wgt and return df
     # -----------------------------
-    df["wgt_nominal"] =  w_new
+    df[wgt_field] =  w_new
     return df
-    
